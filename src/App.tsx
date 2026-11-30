@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from "react";
-import { ChevronLeft, ChevronRight, Volume2, VolumeX, Music, Layers, Sun, Moon, GraduationCap, Sliders, Mic, HelpCircle, Sparkles } from "lucide-react";
+import { ChevronLeft, ChevronRight, Volume2, VolumeX, Music, Layers, Sun, Moon, GraduationCap, Sliders, Mic, HelpCircle, Sparkles, Headphones } from "lucide-react";
 import workestraLogo from "./assets/workestra-logo.png";
 import { HarmonicWheel } from "./components/HarmonicWheel";
 import { ProgressionPlayer } from "./components/ProgressionPlayer";
@@ -8,6 +8,7 @@ import { ChordDiagramInspector } from "./components/ChordDiagramInspector";
 import { ChordMapAtlas } from "./components/ChordMapAtlas";
 import { CapoCalculator } from "./components/CapoCalculator";
 import { VocalPitchDetector } from "./components/VocalPitchDetector";
+import { StudyRoomStudio } from "./components/StudyRoomStudio";
 import { PWAInstallButton } from "./components/PWAInstallButton";
 import { OfflineIndicator } from "./components/OfflineIndicator";
 import { AudioSettingsModal } from "./components/AudioSettingsModal";
@@ -108,6 +109,7 @@ function MainApp() {
   const [showDegrees, setShowDegrees] = useState(true);
   const [studyMode, setStudyMode] = useState(false);
   const [vocalExpandTrigger, setVocalExpandTrigger] = useState(0);
+  const [studyRoomExpandTrigger, setStudyRoomExpandTrigger] = useState(0);
   const [revealedChords, setRevealedChords] = useState<Set<number>>(new Set());
   const [showStudyHint, setShowStudyHint] = useState(false);
   const studyInactivityTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -479,6 +481,23 @@ function MainApp() {
             >
               <Mic className="size-3.5 text-amber-500 shrink-0" />
               <span>{t("vocalTunerBtn")}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setStudyRoomExpandTrigger((v) => v + 1);
+                const el = document.getElementById("study-room-section");
+                if (el) {
+                  el.scrollIntoView({ behavior: "smooth", block: "start" });
+                }
+              }}
+              aria-label="Ir para a Sala de Estudo Multipista"
+              title="Sala de Estudo: Separador de Faixas com IA e Player Multipista"
+              className="flex h-8 items-center gap-1.5 px-3 rounded-full border border-border bg-card text-foreground hover:border-primary/50 hover:text-primary text-[11px] sm:text-xs font-mono font-bold transition-transform active:scale-95 cursor-pointer shadow-xs shrink-0 whitespace-nowrap"
+            >
+              <Headphones className="size-3.5 text-primary shrink-0" />
+              <span>{t("studyRoomBtn")}</span>
             </button>
           </div>
         </header>
@@ -865,7 +884,10 @@ function MainApp() {
           />
         </section>
 
-
+        {/* Sala de Estudo Multipista com IA (Demucs WebGPU/WASM no navegador) */}
+        <section id="study-room-section" className="mt-5 w-full">
+          <StudyRoomStudio expandTrigger={studyRoomExpandTrigger} />
+        </section>
 
         {/* Mapa Visual de Acordes (Atlas Harmônico Completo - Teclado & Violão) */}
         <section className="mt-5 w-full">
