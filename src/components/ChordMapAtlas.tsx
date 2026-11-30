@@ -48,6 +48,7 @@ interface Props {
   soundOn: boolean;
   inversionsMap?: Record<number, number>;
   onInversionChange?: (degreeIndex: number, inv: number) => void;
+  isLeftHanded?: boolean;
 }
 
 type HarmonicFilter = "all" | "tonic" | "subdominant" | "dominant";
@@ -101,6 +102,7 @@ export function ChordMapAtlas({
   soundOn,
   inversionsMap: propInversionsMap,
   onInversionChange,
+  isLeftHanded = false,
 }: Props) {
   const { language, t } = useLanguage();
   const [filter, setFilter] = useState<HarmonicFilter>("all");
@@ -447,6 +449,7 @@ export function ChordMapAtlas({
                 {isGuitar ? (
                   <MiniGuitarDiagram
                     shape={guitarShape}
+                    isLeftHanded={isLeftHanded}
                     onPlayNote={(midi) => {
                       if (soundOn) playChord([midi], "guitar");
                     }}
@@ -526,9 +529,11 @@ export function ChordMapAtlas({
 function MiniGuitarDiagram({
   shape,
   onPlayNote,
+  isLeftHanded = false,
 }: {
   shape: GuitarChordShape;
   onPlayNote?: (midi: number) => void;
+  isLeftHanded?: boolean;
 }) {
   const [activeStringIndex, setActiveStringIndex] = useState<number | null>(null);
 
@@ -545,6 +550,11 @@ function MiniGuitarDiagram({
   const stringNames = ["E", "A", "D", "G", "B", "e"];
   const OPEN_STRINGS_MIDI = [40, 45, 50, 55, 59, 64];
   const isNut = shape.baseFret === 1;
+
+  const getColX = (sIdx: number) => {
+    const eff = isLeftHanded ? 5 - sIdx : sIdx;
+    return LEFT_X + eff * STRING_SPACING;
+  };
 
   const handleStringClick = (e: React.MouseEvent, sIdx: number) => {
     e.stopPropagation();
@@ -615,7 +625,7 @@ function MiniGuitarDiagram({
 
       {/* Vertical strings */}
       {Array.from({ length: 6 }).map((_, sIdx) => {
-        const x = LEFT_X + sIdx * STRING_SPACING;
+        const x = getColX(sIdx);
         const isActive = activeStringIndex === sIdx;
         const sWidth = isActive ? 3.4 : (2.2 - sIdx * 0.25);
         return (
@@ -635,7 +645,7 @@ function MiniGuitarDiagram({
 
       {/* String Tuning Labels at bottom (Clickable) */}
       {stringNames.map((sName, sIdx) => {
-        const x = LEFT_X + sIdx * STRING_SPACING;
+        const x = getColX(sIdx);
         const isActive = activeStringIndex === sIdx;
         return (
           <text
@@ -655,7 +665,7 @@ function MiniGuitarDiagram({
 
       {/* Top markers (O for open, X for muted) - Clickable */}
       {shape.frets.map((f, sIdx) => {
-        const x = LEFT_X + sIdx * STRING_SPACING;
+        const x = getColX(sIdx);
         const y = TOP_Y - 10;
         const isActive = activeStringIndex === sIdx;
 
@@ -697,8 +707,10 @@ function MiniGuitarDiagram({
           const relFret = isNut ? bFret : bFret - shape.baseFret + 1;
           if (relFret >= 1 && relFret <= NUM_FRETS) {
             const y = TOP_Y + (relFret - 0.5) * FRET_SPACING;
-            const x1 = LEFT_X + (6 - shape.barre.fromString) * STRING_SPACING;
-            const x2 = LEFT_X + (6 - shape.barre.toString) * STRING_SPACING;
+            const fromCol = isLeftHanded ? shape.barre.fromString - 1 : 6 - shape.barre.fromString;
+            const toCol = isLeftHanded ? shape.barre.toString - 1 : 6 - shape.barre.toString;
+            const x1 = LEFT_X + fromCol * STRING_SPACING;
+            const x2 = LEFT_X + toCol * STRING_SPACING;
             const minX = Math.min(x1, x2);
             const maxX = Math.max(x1, x2);
 
@@ -733,7 +745,7 @@ function MiniGuitarDiagram({
         const relFret = isNut ? f : f - shape.baseFret + 1;
         if (relFret < 1 || relFret > NUM_FRETS) return null;
 
-        const x = LEFT_X + sIdx * STRING_SPACING;
+        const x = getColX(sIdx);
         const y = TOP_Y + (relFret - 0.5) * FRET_SPACING;
         const fingerNum = shape.fingers ? shape.fingers[sIdx] : 0;
         const isActive = activeStringIndex === sIdx;
@@ -778,7 +790,7 @@ function MiniGuitarDiagram({
 
       {/* Invisible broad hitboxes for each string column */}
       {Array.from({ length: 6 }).map((_, sIdx) => {
-        const x = LEFT_X + sIdx * STRING_SPACING;
+        const x = getColX(sIdx);
         return (
           <rect
             key={`hitbox-${sIdx}`}

@@ -93,6 +93,18 @@ function MainApp() {
     setMetronomeVolume(vol);
     localStorage.setItem("harmonic-wheel-metronome-vol", vol.toString());
   };
+
+  const [isLeftHanded, setIsLeftHanded] = useState<boolean>(() => {
+    if (typeof window !== "undefined") {
+      return localStorage.getItem("harmonic-wheel-left-handed") === "true";
+    }
+    return false;
+  });
+
+  const handleLeftHandedChange = (val: boolean) => {
+    setIsLeftHanded(val);
+    localStorage.setItem("harmonic-wheel-left-handed", val.toString());
+  };
   const [showDegrees, setShowDegrees] = useState(true);
   const [studyMode, setStudyMode] = useState(false);
   const [vocalExpandTrigger, setVocalExpandTrigger] = useState(0);
@@ -802,6 +814,8 @@ function MainApp() {
               onChordSolved={(degIdx) => {
                 setRevealedChords((prev) => new Set(prev).add(degIdx));
               }}
+              isLeftHanded={isLeftHanded}
+              onLeftHandedChange={handleLeftHandedChange}
             />
           ) : (
             <div className="mt-3.5 flex flex-col sm:flex-row items-center justify-between gap-2.5 rounded-xl border border-dashed border-border/80 bg-card/60 px-4 py-3 text-xs text-muted-foreground animate-[fade-in_0.25s_both]">
@@ -874,6 +888,7 @@ function MainApp() {
             }}
             selectedDegreeIndex={selectedChordIndex}
             soundOn={soundOn}
+            isLeftHanded={isLeftHanded}
           />
         </section>
 
@@ -933,6 +948,8 @@ function MainApp() {
           onMasterVolumeChange={handleMasterVolumeChange}
           metronomeVolume={metronomeVolume}
           onMetronomeVolumeChange={handleMetronomeVolumeChange}
+          isLeftHanded={isLeftHanded}
+          onLeftHandedChange={handleLeftHandedChange}
         />
 
         {/* Workestra Authentication Modal */}

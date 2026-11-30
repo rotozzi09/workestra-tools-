@@ -7,6 +7,10 @@ export const translations = {
     // Modal Configurações
     settingsTitle: "Configurações",
     settingsSubtitle: "Ajuste o idioma, timbres de áudio e volumes do aplicativo",
+    leftHandedMode: "Modo Canhoto (Violão)",
+    leftHandedDesc: "Inverte o braço do violão para canhotos",
+    leftHandedShort: "Canhoto",
+    rightHandedShort: "Destro",
     appLanguage: "Idioma do Aplicativo",
     ptBr: "Português (Brasil)",
     enUs: "Inglês (English)",
@@ -232,6 +236,10 @@ export const translations = {
     // Modal Configurações
     settingsTitle: "Settings",
     settingsSubtitle: "Adjust app language, audio timbres, and volume controls",
+    leftHandedMode: "Left-Handed Guitar Mode",
+    leftHandedDesc: "Mirrors the guitar fretboard for left-handed players",
+    leftHandedShort: "Lefty",
+    rightHandedShort: "Righty",
     appLanguage: "App Language",
     ptBr: "Portuguese (Português)",
     enUs: "English",
@@ -457,6 +465,10 @@ export const translations = {
     // Modal Configurações
     settingsTitle: "Configuraciones",
     settingsSubtitle: "Ajusta el idioma del app, timbres de audio y controles de volumen",
+    leftHandedMode: "Modo Zurdo (Guitarra)",
+    leftHandedDesc: "Invierte el mástil de la guitarra para zurdos",
+    leftHandedShort: "Zurdo",
+    rightHandedShort: "Diestro",
     appLanguage: "Idioma de la Aplicación",
     ptBr: "Portugués (Português)",
     enUs: "Inglés (English)",

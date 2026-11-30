@@ -23,6 +23,7 @@ import {
   setMasterVolume,
   setMetronomeVolume,
 } from "../lib/sound";
+import { GuitarColorIcon } from "./InstrumentIcons";
 
 interface AudioSettingsModalProps {
   isOpen: boolean;
@@ -33,6 +34,8 @@ interface AudioSettingsModalProps {
   onMasterVolumeChange: (vol: number) => void;
   metronomeVolume: number;
   onMetronomeVolumeChange: (vol: number) => void;
+  isLeftHanded: boolean;
+  onLeftHandedChange: (val: boolean) => void;
 }
 
 export function AudioSettingsModal({
@@ -44,6 +47,8 @@ export function AudioSettingsModal({
   onMasterVolumeChange,
   metronomeVolume,
   onMetronomeVolumeChange,
+  isLeftHanded,
+  onLeftHandedChange,
 }: AudioSettingsModalProps) {
   const { language, setLanguage, t } = useLanguage();
   const modalRef = useRef<HTMLDivElement>(null);
@@ -186,6 +191,35 @@ export function AudioSettingsModal({
               <span>En</span>
             </button>
           </div>
+        </div>
+
+        {/* Section: Left-Handed Guitar Mode */}
+        <div className="flex items-center justify-between rounded-xl bg-muted/30 border border-border/60 p-3.5">
+          <div className="flex items-center gap-2.5">
+            <GuitarColorIcon active={isLeftHanded} className="w-4 h-4 shrink-0" />
+            <div>
+              <span className="text-xs font-bold text-foreground block">
+                {t("leftHandedMode")}
+              </span>
+              <span className="text-[10px] text-muted-foreground block">
+                {t("leftHandedDesc")}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onLeftHandedChange(!isLeftHanded)}
+            aria-pressed={isLeftHanded}
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+              isLeftHanded ? "bg-primary" : "bg-muted-foreground/30"
+            }`}
+          >
+            <span
+              className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
+                isLeftHanded ? "translate-x-5" : "translate-x-0"
+              }`}
+            />
+          </button>
         </div>
 
         {/* Section 1: Metronome & Master Volumes */}

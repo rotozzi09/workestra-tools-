@@ -34,6 +34,8 @@ interface Props {
   onChordSolved?: (degreeIndex: number) => void;
   initialInversion?: number;
   onInversionChange?: (inv: number) => void;
+  isLeftHanded?: boolean;
+  onLeftHandedChange?: (val: boolean) => void;
 }
 
 const DEGREE_FUNCTIONS: Record<string, Record<Language, { role: string; desc: string }>> = {
@@ -92,6 +94,8 @@ export function ChordDiagramInspector({
   onChordSolved,
   initialInversion = 0,
   onInversionChange,
+  isLeftHanded = false,
+  onLeftHandedChange,
 }: Props) {
   const { language, t } = useLanguage();
   const [isPlayingArpeggio, setIsPlayingArpeggio] = useState(false);
@@ -527,14 +531,32 @@ export function ChordDiagramInspector({
             >
               {instrument === "guitar" ? (
                 <div className="flex flex-col items-center">
-                  <span className="font-mono text-[11px] font-semibold text-muted-foreground uppercase tracking-wider mb-2">
-                    {t("guitarFretboardTitle")}
-                  </span>
+                  <div className="flex items-center gap-2 mb-2">
+                    <span className="font-mono text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">
+                      {t("guitarFretboardTitle")}
+                    </span>
+                    {onLeftHandedChange && (
+                      <button
+                        type="button"
+                        onClick={() => onLeftHandedChange(!isLeftHanded)}
+                        title={t("leftHandedMode")}
+                        aria-pressed={isLeftHanded}
+                        className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold border transition-colors cursor-pointer ${
+                          isLeftHanded
+                            ? "bg-primary/15 text-primary border-primary/40"
+                            : "bg-muted/60 text-muted-foreground border-border/70 hover:text-foreground"
+                        }`}
+                      >
+                        {isLeftHanded ? t("leftHandedShort") : t("rightHandedShort")}
+                      </button>
+                    )}
+                  </div>
                   <GuitarFretboardView
                     shape={guitarShape}
                     chord={inversion > 0 ? slashInfo.slashChord : chord}
                     isHighlighting={isPlayingArpeggio}
                     activeStringIndex={activeGuitarStringIdx}
+                    isLeftHanded={isLeftHanded}
                     onPlayNote={(midi) => {
                       if (soundOn) playChord([midi], "guitar");
                     }}
@@ -833,12 +855,14 @@ function GuitarFretboardView({
   isHighlighting,
   activeStringIndex: externalActiveStringIndex,
   onPlayNote,
+  isLeftHanded = false,
 }: {
   shape: GuitarChordShape;
   chord: string;
   isHighlighting: boolean;
   activeStringIndex?: number | null;
   onPlayNote?: (midi: number) => void;
+  isLeftHanded?: boolean;
 }) {
   const [internalActiveStringIndex, setInternalActiveStringIndex] = useState<number | null>(null);
   const activeStringIndex =
@@ -860,6 +884,11 @@ function GuitarFretboardView({
   const stringNamesPt = ["6ª Corda (Mi grave)", "5ª Corda (Lá)", "4ª Corda (Ré)", "3ª Corda (Sol)", "2ª Corda (Si)", "1ª Corda (Mi agudo)"];
   const OPEN_STRINGS_MIDI = [40, 45, 50, 55, 59, 64];
   const isNut = shape.baseFret === 1;
+
+  const getColX = (sIdx: number) => {
+    const eff = isLeftHanded ? 5 - sIdx : sIdx;
+    return LEFT_X + eff * STRING_SPACING;
+  };
 
   const handleStringClick = (sIdx: number) => {
     const f = shape.frets[sIdx];
@@ -932,7 +961,7 @@ function GuitarFretboardView({
 
       {/* Vertical Strings (from 6th low E to 1st high e) */}
       {Array.from({ length: 6 }).map((_, sIdx) => {
-        const x = LEFT_X + sIdx * STRING_SPACING;
+        const x = getColX(sIdx);
         const isActive = activeStringIndex === sIdx;
         // Thicker stroke for lower strings, with glow when plucked
         const sWidth = isActive ? 3.6 : (2.4 - sIdx * 0.28);
@@ -953,7 +982,7 @@ function GuitarFretboardView({
 
       {/* String Tuning Labels at bottom (Clickable) */}
       {stringNames.map((sName, sIdx) => {
-        const x = LEFT_X + sIdx * STRING_SPACING;
+        const x = getColX(sIdx);
         const isActive = activeStringIndex === sIdx;
         return (
           <text
@@ -973,7 +1002,7 @@ function GuitarFretboardView({
 
       {/* Top markers (O for open, X for muted) - Clickable */}
       {shape.frets.map((f, sIdx) => {
-        const x = LEFT_X + sIdx * STRING_SPACING;
+        const x = getColX(sIdx);
         const y = TOP_Y - 12;
         const isActive = activeStringIndex === sIdx;
 
@@ -1016,8 +1045,10 @@ function GuitarFretboardView({
           const relFret = isNut ? bFret : bFret - shape.baseFret + 1;
           if (relFret >= 1 && relFret <= NUM_FRETS) {
             const y = TOP_Y + (relFret - 0.5) * FRET_SPACING;
-            const x1 = LEFT_X + (6 - shape.barre.fromString) * STRING_SPACING;
-            const x2 = LEFT_X + (6 - shape.barre.toString) * STRING_SPACING;
+            const fromCol = isLeftHanded ? shape.barre.fromString - 1 : 6 - shape.barre.fromString;
+            const toCol = isLeftHanded ? shape.barre.toString - 1 : 6 - shape.barre.toString;
+            const x1 = LEFT_X + fromCol * STRING_SPACING;
+            const x2 = LEFT_X + toCol * STRING_SPACING;
             const minX = Math.min(x1, x2);
             const maxX = Math.max(x1, x2);
 
@@ -1053,7 +1084,7 @@ function GuitarFretboardView({
         const relFret = isNut ? f : f - shape.baseFret + 1;
         if (relFret < 1 || relFret > NUM_FRETS) return null;
 
-        const x = LEFT_X + sIdx * STRING_SPACING;
+        const x = getColX(sIdx);
         const y = TOP_Y + (relFret - 0.5) * FRET_SPACING;
         const fingerNum = shape.fingers ? shape.fingers[sIdx] : 0;
         const isActive = activeStringIndex === sIdx;
@@ -1099,7 +1130,7 @@ function GuitarFretboardView({
 
       {/* Broad invisible hitboxes for easy string tapping on touch devices */}
       {Array.from({ length: 6 }).map((_, sIdx) => {
-        const x = LEFT_X + sIdx * STRING_SPACING;
+        const x = getColX(sIdx);
         return (
           <rect
             key={`hitbox-${sIdx}`}
