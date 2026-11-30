@@ -20,16 +20,19 @@ import {
   AlertCircle,
   Cpu,
   AudioLines,
+  Plus,
 } from "lucide-react";
 import { useLanguage } from "../contexts/LanguageContext";
 import {
   StemKey,
+  StemCategory,
   SeparationProgress,
   detectWebGpuSupport,
   isModelCached,
   clearCachedModel,
   separateAudioFile,
-  extractPeaksFromAudioBuffer,
+  identifyStemFromFilename,
+  extractCombinedPeaksFromBuffers,
   encodeWavFromAudioBuffer,
 } from "../lib/stemSeparator";
 
@@ -37,24 +40,17 @@ interface StudyRoomStudioProps {
   expandTrigger?: number;
 }
 
-interface StemChannelState {
+interface MixerTrack {
+  id: string;
+  label: string;
+  category: StemCategory;
   volume: number; // 0 .. 1.25
   muted: boolean;
   solo: boolean;
 }
 
-type StemMap<T> = Record<StemKey, T>;
-
-const STEM_ORDER: StemKey[] = ["vocals", "drums", "bass", "other"];
-
-const DEFAULT_CHANNEL_STATES: StemMap<StemChannelState> = {
-  vocals: { volume: 1, muted: false, solo: false },
-  drums: { volume: 1, muted: false, solo: false },
-  bass: { volume: 1, muted: false, solo: false },
-  other: { volume: 1, muted: false, solo: false },
-};
-
 const SPEED_OPTIONS = [0.75, 0.85, 1.0, 1.15];
+const AUDIO_EXT_REGEX = /\.(mp3|wav|m4a|ogg|flac|aac|webm)$/i;
 
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
@@ -84,43 +80,36 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
     stage: "idle",
     percent: 0,
   });
+  const [importingStatus, setImportingStatus] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
 
-  // Loaded stems state
+  // Loaded multitrack song state
   const [songTitle, setSongTitle] = useState<string>("");
   const [sourceLabel, setSourceLabel] = useState<string>("");
   const [duration, setDuration] = useState<number>(0);
   const [peaks, setPeaks] = useState<number[]>([]);
-  const [availableStems, setAvailableStems] = useState<StemMap<boolean>>({
-    vocals: false,
-    drums: false,
-    bass: false,
-    other: false,
-  });
+  const [tracks, setTracks] = useState<MixerTrack[]>([]);
 
-  // Manual import file slots
-  const [manualFiles, setManualFiles] = useState<Partial<StemMap<File>>>({});
   const [isDraggingAi, setIsDraggingAi] = useState(false);
+  const [isDraggingManual, setIsDraggingManual] = useState(false);
 
-  // Playback & Mixer state
+  // Playback state
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [speed, setSpeed] = useState(1.0);
   const [loopA, setLoopA] = useState<number | null>(null);
   const [loopB, setLoopB] = useState<number | null>(null);
   const [loopEnabled, setLoopEnabled] = useState(false);
-  const [channels, setChannels] = useState<StemMap<StemChannelState>>(
-    DEFAULT_CHANNEL_STATES
-  );
 
-  // Web Audio refs
+  // Web Audio refs (dynamic per track ID)
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const buffersRef = useRef<Partial<StemMap<AudioBuffer>>>({});
-  const gainNodesRef = useRef<Partial<StemMap<GainNode>>>({});
-  const sourceNodesRef = useRef<Partial<StemMap<AudioBufferSourceNode>>>({});
+  const buffersRef = useRef<Map<string, AudioBuffer>>(new Map());
+  const gainNodesRef = useRef<Map<string, GainNode>>(new Map());
+  const sourceNodesRef = useRef<Map<string, AudioBufferSourceNode>>(new Map());
 
   // Clock refs for sample-accurate multitrack sync
+  const tracksRef = useRef<MixerTrack[]>([]);
   const isPlayingRef = useRef(false);
   const playStartCtxTimeRef = useRef(0);
   const playStartOffsetRef = useRef(0);
@@ -133,6 +122,12 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
   const rafRef = useRef<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputAiRef = useRef<HTMLInputElement | null>(null);
+  const fileInputManualRef = useRef<HTMLInputElement | null>(null);
+  const fileInputAddMoreRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    tracksRef.current = tracks;
+  }, [tracks]);
 
   useEffect(() => {
     speedRef.current = speed;
@@ -182,52 +177,53 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
           .webkitAudioContext;
       audioCtxRef.current = new AudioCtx();
     }
-    const ctx = audioCtxRef.current;
-    STEM_ORDER.forEach((stem) => {
-      if (!gainNodesRef.current[stem]) {
-        const g = ctx.createGain();
-        g.connect(ctx.destination);
-        gainNodesRef.current[stem] = g;
-      }
-    });
-    return ctx;
+    return audioCtxRef.current;
   }, []);
 
-  const applyChannelGains = useCallback(
-    (nextChannels: StemMap<StemChannelState>) => {
-      const ctx = audioCtxRef.current;
-      if (!ctx) return;
-      const anySolo = STEM_ORDER.some((k) => nextChannels[k].solo);
-      STEM_ORDER.forEach((k) => {
-        const gainNode = gainNodesRef.current[k];
-        if (!gainNode) return;
-        const ch = nextChannels[k];
-        const effective =
-          ch.muted || (anySolo && !ch.solo) ? 0 : ch.volume;
-        gainNode.gain.setTargetAtTime(effective, ctx.currentTime, 0.015);
+  const ensureGainNodes = useCallback(
+    (trackList: MixerTrack[]) => {
+      const ctx = ensureAudioContext();
+      trackList.forEach((tr) => {
+        if (!gainNodesRef.current.has(tr.id)) {
+          const g = ctx.createGain();
+          g.connect(ctx.destination);
+          gainNodesRef.current.set(tr.id, g);
+        }
       });
     },
-    []
+    [ensureAudioContext]
   );
 
+  const applyTrackGains = useCallback((trackList: MixerTrack[]) => {
+    const ctx = audioCtxRef.current;
+    if (!ctx) return;
+    const anySolo = trackList.some((tr) => tr.solo);
+    trackList.forEach((tr) => {
+      const gainNode = gainNodesRef.current.get(tr.id);
+      if (!gainNode) return;
+      const effective = tr.muted || (anySolo && !tr.solo) ? 0 : tr.volume;
+      gainNode.gain.setTargetAtTime(effective, ctx.currentTime, 0.015);
+    });
+  }, []);
+
   useEffect(() => {
-    applyChannelGains(channels);
-  }, [channels, applyChannelGains]);
+    if (tracks.length > 0) {
+      ensureGainNodes(tracks);
+      applyTrackGains(tracks);
+    }
+  }, [tracks, ensureGainNodes, applyTrackGains]);
 
   const stopSourcesOnly = useCallback(() => {
-    STEM_ORDER.forEach((stem) => {
-      const src = sourceNodesRef.current[stem];
-      if (src) {
-        try {
-          src.onended = null;
-          src.stop();
-          src.disconnect();
-        } catch {
-          // Ignore already stopped
-        }
-        delete sourceNodesRef.current[stem];
+    sourceNodesRef.current.forEach((src) => {
+      try {
+        src.onended = null;
+        src.stop();
+        src.disconnect();
+      } catch {
+        // Ignore already stopped
       }
     });
+    sourceNodesRef.current.clear();
   }, []);
 
   const getCurrentTrackTime = useCallback((): number => {
@@ -255,7 +251,10 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
       const height = canvas.clientHeight;
       if (width === 0 || height === 0) return;
 
-      if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
+      if (
+        canvas.width !== Math.floor(width * dpr) ||
+        canvas.height !== Math.floor(height * dpr)
+      ) {
         canvas.width = Math.floor(width * dpr);
         canvas.height = Math.floor(height * dpr);
       }
@@ -267,7 +266,6 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
       const dur = durationRef.current || 1;
       const isDark = document.documentElement.classList.contains("dark");
 
-      // Draw A-B loop region highlight
       if (loopARef.current !== null && loopBRef.current !== null) {
         const startRatio = Math.min(loopARef.current, loopBRef.current) / dur;
         const endRatio = Math.max(loopARef.current, loopBRef.current) / dur;
@@ -279,7 +277,8 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
         ctx.fillRect(x1, 0, Math.max(2, x2 - x1), height);
       }
 
-      const barList = peaks.length > 0 ? peaks : Array.from({ length: 90 }, () => 0.25);
+      const barList =
+        peaks.length > 0 ? peaks : Array.from({ length: 90 }, () => 0.25);
       const barCount = barList.length;
       const gap = 2;
       const barWidth = Math.max(1.5, (width - gap * (barCount - 1)) / barCount);
@@ -304,7 +303,6 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
         ctx.fill();
       }
 
-      // Draw A and B markers
       const drawMarker = (sec: number | null, label: string, color: string) => {
         if (sec === null) return;
         const x = Math.min(width - 12, Math.max(0, (sec / dur) * width));
@@ -325,7 +323,6 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
       drawMarker(loopARef.current, "A", "#f59e0b");
       drawMarker(loopBRef.current, "B", "#fbbf24");
 
-      // Draw playhead
       const headX = Math.min(width - 1, Math.max(1, progressRatio * width));
       ctx.strokeStyle = isDark ? "#ffffff" : "#0f172a";
       ctx.lineWidth = 2;
@@ -371,7 +368,8 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
       }
 
       stopSourcesOnly();
-      applyChannelGains(channels);
+      ensureGainNodes(tracksRef.current);
+      applyTrackGains(tracksRef.current);
 
       const safeOffset = Math.min(
         Math.max(0, fromOffset),
@@ -380,9 +378,9 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
       const startTime = ctx.currentTime + 0.02;
 
       let startedAny = false;
-      STEM_ORDER.forEach((stem) => {
-        const buffer = buffersRef.current[stem];
-        const gainNode = gainNodesRef.current[stem];
+      tracksRef.current.forEach((tr) => {
+        const buffer = buffersRef.current.get(tr.id);
+        const gainNode = gainNodesRef.current.get(tr.id);
         if (!buffer || !gainNode) return;
         if (safeOffset >= buffer.duration) return;
 
@@ -391,7 +389,7 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
         source.playbackRate.value = speedRef.current;
         source.connect(gainNode);
         source.start(startTime, safeOffset);
-        sourceNodesRef.current[stem] = source;
+        sourceNodesRef.current.set(tr.id, source);
         startedAny = true;
       });
 
@@ -434,10 +432,10 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
       rafRef.current = requestAnimationFrame(tick);
     },
     [
-      applyChannelGains,
-      channels,
+      applyTrackGains,
       drawWaveform,
       ensureAudioContext,
+      ensureGainNodes,
       getCurrentTrackTime,
       stopPlayback,
       stopSourcesOnly,
@@ -450,6 +448,14 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
       abortControllerRef.current?.abort();
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       stopSourcesOnly();
+      gainNodesRef.current.forEach((g) => {
+        try {
+          g.disconnect();
+        } catch {
+          // ignore
+        }
+      });
+      gainNodesRef.current.clear();
       if (audioCtxRef.current) {
         void audioCtxRef.current.close().catch(() => {});
         audioCtxRef.current = null;
@@ -490,14 +496,11 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
       const currentPos = getCurrentTrackTime();
       playStartCtxTimeRef.current = audioCtxRef.current.currentTime;
       playStartOffsetRef.current = currentPos;
-      STEM_ORDER.forEach((stem) => {
-        const src = sourceNodesRef.current[stem];
-        if (src) {
-          src.playbackRate.setValueAtTime(
-            nextSpeed,
-            audioCtxRef.current!.currentTime
-          );
-        }
+      sourceNodesRef.current.forEach((src) => {
+        src.playbackRate.setValueAtTime(
+          nextSpeed,
+          audioCtxRef.current!.currentTime
+        );
       });
     }
     speedRef.current = nextSpeed;
@@ -506,32 +509,38 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
 
   const resetLoadedSong = () => {
     stopPlayback(true);
-    buffersRef.current = {};
+    buffersRef.current.clear();
+    gainNodesRef.current.forEach((g) => {
+      try {
+        g.disconnect();
+      } catch {
+        // ignore
+      }
+    });
+    gainNodesRef.current.clear();
+    setTracks([]);
     setSongTitle("");
     setSourceLabel("");
     setDuration(0);
     setPeaks([]);
-    setAvailableStems({
-      vocals: false,
-      drums: false,
-      bass: false,
-      other: false,
-    });
     setLoopA(null);
     setLoopB(null);
     setLoopEnabled(false);
-    setChannels(DEFAULT_CHANNEL_STATES);
     setErrorMsg(null);
+    setImportingStatus(null);
   };
 
   const handleAiFileSelected = async (file: File) => {
-    const validExtensions = /\.(mp3|wav|m4a|ogg|flac|aac|webm)$/i;
-    if (!file.type.startsWith("audio/") && !validExtensions.test(file.name)) {
-      setErrorMsg("Formato inválido. Envie um arquivo MP3, WAV, M4A, OGG ou FLAC.");
+    if (!file.type.startsWith("audio/") && !AUDIO_EXT_REGEX.test(file.name)) {
+      setErrorMsg(
+        "Formato inválido. Envie um arquivo MP3, WAV, M4A, OGG ou FLAC."
+      );
       return;
     }
     if (file.size > 150 * 1024 * 1024) {
-      setErrorMsg("Arquivo muito grande (máximo 150 MB para processamento no navegador).");
+      setErrorMsg(
+        "Arquivo muito grande (máximo 150 MB para processamento no navegador)."
+      );
       return;
     }
 
@@ -550,25 +559,35 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
         onProgress: (p) => setProgress(p),
       });
 
-      buffersRef.current = {
-        vocals: result.buffers.vocals,
-        drums: result.buffers.drums,
-        bass: result.buffers.bass,
-        other: result.buffers.other,
+      const stemKeys: StemKey[] = ["vocals", "drums", "bass", "other"];
+      const stemLabels: Record<StemKey, string> = {
+        vocals: t("studyRoomStemVocals"),
+        drums: t("studyRoomStemDrums"),
+        bass: t("studyRoomStemBass"),
+        other: t("studyRoomStemOther"),
       };
 
+      const nextTracks: MixerTrack[] = stemKeys.map((k) => {
+        const id = `ai-${k}-${Date.now()}`;
+        buffersRef.current.set(id, result.buffers[k]);
+        return {
+          id,
+          label: stemLabels[k],
+          category: k,
+          volume: 1,
+          muted: false,
+          solo: false,
+        };
+      });
+
+      ensureGainNodes(nextTracks);
+      setTracks(nextTracks);
       setSongTitle(file.name.replace(/\.[^/.]+$/, ""));
       setSourceLabel(
         result.backend === "webgpu" ? "Demucs WebGPU" : "Demucs WASM CPU"
       );
       setDuration(result.duration);
       setPeaks(result.peaks);
-      setAvailableStems({
-        vocals: true,
-        drums: true,
-        bass: true,
-        other: true,
-      });
       setModelCached(true);
     } catch (err) {
       if ((err as Error)?.name === "AbortError") {
@@ -587,70 +606,164 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
     }
   };
 
-  const handleImportManualStems = async () => {
-    const entries = STEM_ORDER.filter((k) => Boolean(manualFiles[k]));
-    if (entries.length === 0) return;
+  const handleImportMultipleFiles = async (
+    fileList: FileList | File[],
+    appendMode = false
+  ) => {
+    const pickedFiles = Array.from(fileList).filter(
+      (f) => f.type.startsWith("audio/") || AUDIO_EXT_REGEX.test(f.name)
+    );
 
-    resetLoadedSong();
+    if (pickedFiles.length === 0) {
+      setErrorMsg(
+        "Nenhum arquivo de áudio válido encontrado (use MP3, WAV, M4A, OGG ou FLAC)."
+      );
+      return;
+    }
+
+    if (!appendMode) {
+      resetLoadedSong();
+    } else {
+      stopPlayback(false);
+    }
+
     setIsProcessing(true);
-    setProgress({ stage: "decoding", percent: 25 });
     setErrorMsg(null);
+    setProgress({ stage: "decoding", percent: 0 });
 
     try {
       const ctx = ensureAudioContext();
-      const loadedBuffers: Partial<StemMap<AudioBuffer>> = {};
-      const nextAvailable: StemMap<boolean> = {
-        vocals: false,
-        drums: false,
-        bass: false,
-        other: false,
-      };
-      let maxDuration = 0;
-      let firstBuffer: AudioBuffer | null = null;
+      const newTracks: MixerTrack[] = [];
+      const allBuffers: AudioBuffer[] = appendMode
+        ? Array.from(buffersRef.current.values())
+        : [];
+      let maxDuration = appendMode ? durationRef.current : 0;
 
-      for (const stem of entries) {
-        const f = manualFiles[stem];
-        if (!f) continue;
-        const arr = await f.arrayBuffer();
+      for (let i = 0; i < pickedFiles.length; i++) {
+        const file = pickedFiles[i]!;
+        setImportingStatus(
+          `${i + 1} / ${pickedFiles.length} — ${file.name}`
+        );
+        setProgress({
+          stage: "decoding",
+          percent: Math.round(((i + 0.5) / pickedFiles.length) * 100),
+        });
+
+        const arr = await file.arrayBuffer();
         const decoded = await ctx.decodeAudioData(arr);
-        loadedBuffers[stem] = decoded;
-        nextAvailable[stem] = true;
+        const { category, cleanName } = identifyStemFromFilename(file.name);
+        const id = `stem-${Date.now()}-${i}-${Math.random()
+          .toString(36)
+          .slice(2, 6)}`;
+
+        buffersRef.current.set(id, decoded);
+        allBuffers.push(decoded);
         if (decoded.duration > maxDuration) maxDuration = decoded.duration;
-        if (!firstBuffer) firstBuffer = decoded;
+
+        newTracks.push({
+          id,
+          label: cleanName,
+          category,
+          volume: 1,
+          muted: false,
+          solo: false,
+        });
       }
 
-      buffersRef.current = loadedBuffers;
-      setAvailableStems(nextAvailable);
+      const finalTracks = appendMode
+        ? [...tracksRef.current, ...newTracks]
+        : newTracks;
+
+      ensureGainNodes(finalTracks);
+      setTracks(finalTracks);
       setDuration(maxDuration);
-      setPeaks(firstBuffer ? extractPeaksFromAudioBuffer(firstBuffer, 120) : []);
-      setSongTitle(
-        manualFiles[entries[0]!]?.name.replace(/\.[^/.]+$/, "") ||
-          "Faixas Importadas"
-      );
-      setSourceLabel("Stems Locais");
+      setPeaks(extractCombinedPeaksFromBuffers(allBuffers, 120));
+
+      if (!appendMode) {
+        setSongTitle(
+          pickedFiles.length === 1
+            ? newTracks[0]!.label
+            : `${pickedFiles.length} ${t("studyRoomTracksLoaded")}`
+        );
+        setSourceLabel("Stems Locais");
+      } else {
+        setSongTitle(
+          `${finalTracks.length} ${t("studyRoomTracksLoaded")}`
+        );
+      }
     } catch (err) {
       setErrorMsg(
         err instanceof Error
           ? err.message
-          : "Não foi possível decodificar uma das faixas."
+          : "Não foi possível decodificar um dos arquivos selecionados."
       );
     } finally {
       setIsProcessing(false);
+      setImportingStatus(null);
       setProgress({ stage: "idle", percent: 0 });
     }
   };
 
-  const handleDownloadStem = (stem: StemKey) => {
-    const buffer = buffersRef.current[stem];
+  const handleRemoveTrack = (trackId: string) => {
+    if (tracks.length <= 1) return;
+    const wasPlaying = isPlayingRef.current;
+    const pos = getCurrentTrackTime();
+    if (wasPlaying) stopPlayback(false);
+
+    const src = sourceNodesRef.current.get(trackId);
+    if (src) {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+      sourceNodesRef.current.delete(trackId);
+    }
+    const g = gainNodesRef.current.get(trackId);
+    if (g) {
+      try {
+        g.disconnect();
+      } catch {
+        // ignore
+      }
+      gainNodesRef.current.delete(trackId);
+    }
+    buffersRef.current.delete(trackId);
+
+    const remaining = tracks.filter((tr) => tr.id !== trackId);
+    const remainingBuffers: AudioBuffer[] = [];
+    let maxDur = 0;
+    remaining.forEach((tr) => {
+      const buf = buffersRef.current.get(tr.id);
+      if (buf) {
+        remainingBuffers.push(buf);
+        if (buf.duration > maxDur) maxDur = buf.duration;
+      }
+    });
+
+    setTracks(remaining);
+    setDuration(maxDur);
+    setPeaks(extractCombinedPeaksFromBuffers(remainingBuffers, 120));
+    if (sourceLabel === "Stems Locais") {
+      setSongTitle(`${remaining.length} ${t("studyRoomTracksLoaded")}`);
+    }
+    if (wasPlaying) {
+      void startPlayback(Math.min(pos, maxDur));
+    }
+  };
+
+  const handleDownloadTrack = (track: MixerTrack) => {
+    const buffer = buffersRef.current.get(track.id);
     if (!buffer) return;
     const blob = encodeWavFromAudioBuffer(buffer);
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    const safeTitle = (songTitle || "workestra-track")
+    const safeName = track.label
       .toLowerCase()
       .replace(/[^a-z0-9-_]+/gi, "-");
     a.href = url;
-    a.download = `${safeTitle}-${stem}.wav`;
+    a.download = `${safeName || track.category}.wav`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -660,40 +773,66 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
   const applyPreset = (
     preset: "full" | "karaoke" | "vocals" | "no_drums" | "no_harmony"
   ) => {
-    setChannels((prev) => {
-      const resetAll: StemMap<StemChannelState> = {
-        vocals: { volume: prev.vocals.volume || 1, muted: false, solo: false },
-        drums: { volume: prev.drums.volume || 1, muted: false, solo: false },
-        bass: { volume: prev.bass.volume || 1, muted: false, solo: false },
-        other: { volume: prev.other.volume || 1, muted: false, solo: false },
-      };
-      if (preset === "karaoke") {
-        resetAll.vocals.muted = true;
-      } else if (preset === "vocals") {
-        resetAll.vocals.solo = true;
-      } else if (preset === "no_drums") {
-        resetAll.drums.muted = true;
-      } else if (preset === "no_harmony") {
-        resetAll.other.muted = true;
-      }
-      return resetAll;
-    });
+    setTracks((prev) =>
+      prev.map((tr) => {
+        if (preset === "full") {
+          return { ...tr, muted: false, solo: false };
+        }
+        if (preset === "karaoke") {
+          return {
+            ...tr,
+            solo: false,
+            muted: tr.category === "vocals",
+          };
+        }
+        if (preset === "vocals") {
+          return {
+            ...tr,
+            muted: false,
+            solo: tr.category === "vocals",
+          };
+        }
+        if (preset === "no_drums") {
+          return {
+            ...tr,
+            solo: false,
+            muted: tr.category === "drums",
+          };
+        }
+        // no_harmony: muta harmonia/guitar/keys/other para tocar junto
+        return {
+          ...tr,
+          solo: false,
+          muted:
+            tr.category === "guitar" ||
+            tr.category === "keys" ||
+            tr.category === "other",
+        };
+      })
+    );
   };
 
-  const getStemMeta = (stem: StemKey) => {
-    switch (stem) {
+  const getCategoryMeta = (cat: StemCategory) => {
+    switch (cat) {
       case "vocals":
         return { label: t("studyRoomStemVocals"), Icon: Mic2 };
       case "drums":
         return { label: t("studyRoomStemDrums"), Icon: Drum };
       case "bass":
         return { label: t("studyRoomStemBass"), Icon: Guitar };
+      case "guitar":
+        return { label: t("studyRoomStemGuitar"), Icon: Guitar };
+      case "keys":
+        return { label: t("studyRoomStemKeys"), Icon: Music };
       case "other":
-        return { label: t("studyRoomStemOther"), Icon: Music };
+        return { label: t("studyRoomStemOther"), Icon: AudioLines };
     }
   };
 
   const getStageLabel = () => {
+    if (importingStatus) {
+      return `${t("studyRoomStageDecoding")} (${importingStatus})`;
+    }
     switch (progress.stage) {
       case "decoding":
         return t("studyRoomStageDecoding");
@@ -712,8 +851,16 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
     }
   };
 
-  const hasLoadedSong = duration > 0 && STEM_ORDER.some((s) => availableStems[s]);
-  const anySolo = STEM_ORDER.some((s) => channels[s].solo);
+  const hasLoadedSong = duration > 0 && tracks.length > 0;
+  const anySolo = tracks.some((tr) => tr.solo);
+  const hasVocals = tracks.some((tr) => tr.category === "vocals");
+  const hasDrums = tracks.some((tr) => tr.category === "drums");
+  const hasHarmony = tracks.some(
+    (tr) =>
+      tr.category === "guitar" ||
+      tr.category === "keys" ||
+      tr.category === "other"
+  );
 
   return (
     <article className="w-full rounded-2xl bg-card border border-border shadow-xs overflow-hidden transition-all duration-300">
@@ -749,7 +896,9 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
             e.stopPropagation();
             setIsExpanded((prev) => !prev);
           }}
-          aria-label={isExpanded ? "Recolher Sala de Estudo" : "Expandir Sala de Estudo"}
+          aria-label={
+            isExpanded ? "Recolher Sala de Estudo" : "Expandir Sala de Estudo"
+          }
           className="size-8 flex items-center justify-center rounded-lg border border-border bg-card text-muted-foreground hover:text-foreground hover:border-primary/50 transition-colors shrink-0 cursor-pointer mt-0.5"
         >
           {isExpanded ? (
@@ -782,7 +931,7 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
             </div>
           )}
 
-          {/* Setup / Upload View when no song loaded yet */}
+          {/* Setup / Upload View */}
           {!hasLoadedSong && !isProcessing && (
             <div className="space-y-4">
               {/* Segmented mode switcher */}
@@ -812,38 +961,39 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
                   </button>
                 </div>
 
-                {/* Unboxed quiet technical metadata */}
-                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-muted-foreground">
-                  <span className="inline-flex items-center gap-1.5">
-                    <Cpu className="size-3.5 text-primary" />
-                    {hasWebGpu
-                      ? t("studyRoomWebGpuReady")
-                      : t("studyRoomWasmFallback")}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {modelCached
-                      ? t("studyRoomModelCached")
-                      : t("studyRoomModelFirstUse")}
-                  </span>
-                  {modelCached && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void clearCachedModel().then(() =>
-                            setModelCached(false)
-                          );
-                        }}
-                        className="inline-flex items-center gap-1 text-muted-foreground hover:text-destructive underline cursor-pointer"
-                      >
-                        <Trash2 className="size-3" />
-                        {t("studyRoomClearCache")}
-                      </button>
-                    </>
-                  )}
-                </div>
+                {inputMode === "ai" && (
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-muted-foreground">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Cpu className="size-3.5 text-primary" />
+                      {hasWebGpu
+                        ? t("studyRoomWebGpuReady")
+                        : t("studyRoomWasmFallback")}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {modelCached
+                        ? t("studyRoomModelCached")
+                        : t("studyRoomModelFirstUse")}
+                    </span>
+                    {modelCached && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void clearCachedModel().then(() =>
+                              setModelCached(false)
+                            );
+                          }}
+                          className="inline-flex items-center gap-1 text-muted-foreground hover:text-destructive underline cursor-pointer"
+                        >
+                          <Trash2 className="size-3" />
+                          {t("studyRoomClearCache")}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
 
               {inputMode === "ai" ? (
@@ -897,80 +1047,57 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
                   </button>
                 </div>
               ) : (
-                <div className="space-y-4">
-                  <p className="text-xs text-muted-foreground">
-                    {t("studyRoomImportHint")}
-                  </p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                    {STEM_ORDER.map((stem) => {
-                      const { label, Icon } = getStemMeta(stem);
-                      const file = manualFiles[stem];
-                      return (
-                        <label
-                          key={stem}
-                          className={`flex flex-col justify-between gap-2 rounded-xl border p-3.5 cursor-pointer transition-colors ${
-                            file
-                              ? "border-primary bg-primary/5"
-                              : "border-border bg-muted/20 hover:border-primary/40"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="inline-flex items-center gap-2 text-xs font-bold text-foreground">
-                              <Icon className="size-4 text-primary" />
-                              {label}
-                            </span>
-                            {file && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.preventDefault();
-                                  setManualFiles((prev) => {
-                                    const copy = { ...prev };
-                                    delete copy[stem];
-                                    return copy;
-                                  });
-                                }}
-                                aria-label="Remover faixa"
-                                className="p-1 text-muted-foreground hover:text-destructive cursor-pointer"
-                              >
-                                <X className="size-3.5" />
-                              </button>
-                            )}
-                          </div>
-                          <span className="text-[11px] font-mono text-muted-foreground truncate">
-                            {file ? file.name : t("studyRoomChooseStem")}
-                          </span>
-                          <input
-                            type="file"
-                            accept="audio/*,.mp3,.wav,.m4a,.ogg,.flac"
-                            className="hidden"
-                            onChange={(e) => {
-                              const picked = e.target.files?.[0];
-                              if (picked) {
-                                setManualFiles((prev) => ({
-                                  ...prev,
-                                  [stem]: picked,
-                                }));
-                              }
-                            }}
-                          />
-                        </label>
-                      );
-                    })}
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setIsDraggingManual(true);
+                  }}
+                  onDragLeave={() => setIsDraggingManual(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setIsDraggingManual(false);
+                    if (e.dataTransfer.files?.length) {
+                      void handleImportMultipleFiles(e.dataTransfer.files, false);
+                    }
+                  }}
+                  className={`flex flex-col items-center justify-center text-center gap-3 rounded-xl border-2 border-dashed p-6 sm:p-8 transition-colors ${
+                    isDraggingManual
+                      ? "border-primary bg-primary/10"
+                      : "border-border bg-muted/20 hover:border-primary/50"
+                  }`}
+                >
+                  <div className="size-12 rounded-full bg-primary/10 text-primary flex items-center justify-center">
+                    <Upload className="size-6" />
                   </div>
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      disabled={
-                        !STEM_ORDER.some((k) => Boolean(manualFiles[k]))
+                  <div className="space-y-1 max-w-lg">
+                    <p className="text-sm font-bold text-foreground">
+                      {t("studyRoomImportDropTitle")}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      {t("studyRoomImportHint")}
+                    </p>
+                  </div>
+                  <input
+                    ref={fileInputManualRef}
+                    type="file"
+                    multiple
+                    accept="audio/*,.mp3,.wav,.m4a,.ogg,.flac,.aac,.webm"
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files?.length) {
+                        void handleImportMultipleFiles(e.target.files, false);
                       }
-                      onClick={() => void handleImportManualStems()}
-                      className="inline-flex items-center gap-2 rounded-lg bg-primary text-primary-foreground px-4 py-2.5 text-xs font-bold shadow-xs hover:bg-primary/90 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer min-h-[40px]"
-                    >
-                      <Play className="size-4" />
-                      <span>{t("studyRoomOpenMixer")}</span>
-                    </button>
-                  </div>
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputManualRef.current?.click()}
+                    className="inline-flex items-center gap-2 rounded-lg bg-primary text-primary-foreground px-4 py-2.5 text-xs font-bold shadow-xs hover:bg-primary/90 transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[40px]"
+                  >
+                    <Upload className="size-4" />
+                    <span>{t("studyRoomSelectMultiple")}</span>
+                  </button>
                 </div>
               )}
             </div>
@@ -996,13 +1123,15 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
                   <span className="font-mono text-base font-bold tabular-nums text-primary">
                     {Math.round(progress.percent)}%
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => abortControllerRef.current?.abort()}
-                    className="px-3.5 py-2 rounded-lg border border-border bg-card text-xs font-semibold text-foreground hover:border-destructive/50 hover:text-destructive transition-colors cursor-pointer min-h-[36px]"
-                  >
-                    {t("studyRoomCancel")}
-                  </button>
+                  {abortControllerRef.current && (
+                    <button
+                      type="button"
+                      onClick={() => abortControllerRef.current?.abort()}
+                      className="px-3.5 py-2 rounded-lg border border-border bg-card text-xs font-semibold text-foreground hover:border-destructive/50 hover:text-destructive transition-colors cursor-pointer min-h-[36px]"
+                    >
+                      {t("studyRoomCancel")}
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1020,25 +1149,50 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
           {/* Multitrack Player & Mixer */}
           {hasLoadedSong && !isProcessing && (
             <div className="space-y-5">
-              {/* Song info + quick presets */}
+              {/* Song info + Add More / Reset */}
               <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-border/60">
                 <div className="flex flex-wrap items-baseline gap-2 min-w-0">
                   <h3 className="text-base font-bold text-foreground truncate">
                     {songTitle}
                   </h3>
                   <span className="text-xs font-mono text-muted-foreground tabular-nums">
-                    · {formatTime(duration)} · {sourceLabel}
+                    · {formatTime(duration)} · {tracks.length}{" "}
+                    {t("studyRoomTracksLoaded")} · {sourceLabel}
                   </span>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={resetLoadedSong}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card text-xs font-semibold text-muted-foreground hover:text-foreground hover:border-primary/50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <Upload className="size-3.5" />
-                  <span>{t("studyRoomNewSong")}</span>
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <input
+                    ref={fileInputAddMoreRef}
+                    type="file"
+                    multiple
+                    accept="audio/*,.mp3,.wav,.m4a,.ogg,.flac,.aac,.webm"
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files?.length) {
+                        void handleImportMultipleFiles(e.target.files, true);
+                      }
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputAddMoreRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card text-xs font-semibold text-foreground hover:border-primary/50 hover:text-primary transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="size-3.5" />
+                    <span>{t("studyRoomAddMoreStems")}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={resetLoadedSong}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card text-xs font-semibold text-muted-foreground hover:text-foreground hover:border-primary/50 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Upload className="size-3.5" />
+                    <span>{t("studyRoomNewSong")}</span>
+                  </button>
+                </div>
               </div>
 
               {/* Waveform Canvas */}
@@ -1198,7 +1352,7 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
                 >
                   {t("studyRoomPresetFull")}
                 </button>
-                {availableStems.vocals && (
+                {hasVocals && (
                   <>
                     <button
                       type="button"
@@ -1216,7 +1370,7 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
                     </button>
                   </>
                 )}
-                {availableStems.drums && (
+                {hasDrums && (
                   <button
                     type="button"
                     onClick={() => applyPreset("no_drums")}
@@ -1225,7 +1379,7 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
                     {t("studyRoomPresetNoDrums")}
                   </button>
                 )}
-                {availableStems.other && (
+                {hasHarmony && (
                   <button
                     type="button"
                     onClick={() => applyPreset("no_harmony")}
@@ -1236,35 +1390,62 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
                 )}
               </div>
 
-              {/* 4-Channel Stem Mixer */}
+              {/* Dynamic N-Channel Stem Mixer */}
               <div className="divide-y divide-border/60 rounded-xl border border-border/70 bg-muted/15">
-                {STEM_ORDER.filter((s) => availableStems[s]).map((stem) => {
-                  const { label, Icon } = getStemMeta(stem);
-                  const ch = channels[stem];
-                  const isSilenced = ch.muted || (anySolo && !ch.solo);
+                {tracks.map((tr) => {
+                  const { Icon } = getCategoryMeta(tr.category);
+                  const isSilenced = tr.muted || (anySolo && !tr.solo);
 
                   return (
                     <div
-                      key={stem}
+                      key={tr.id}
                       className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 transition-opacity ${
                         isSilenced ? "opacity-55" : "opacity-100"
                       }`}
                     >
-                      <div className="flex items-center gap-3 min-w-[170px]">
+                      <div className="flex items-center gap-3 min-w-[200px] max-w-full sm:max-w-[260px]">
                         <div className="size-9 rounded-lg bg-card border border-border/80 flex items-center justify-center text-primary shrink-0">
                           <Icon className="size-4" />
                         </div>
-                        <div className="min-w-0">
-                          <span className="text-sm font-bold text-foreground block truncate">
-                            {label}
+                        <div className="min-w-0 flex-1">
+                          <span
+                            className="text-sm font-bold text-foreground block truncate"
+                            title={tr.label}
+                          >
+                            {tr.label}
                           </span>
-                          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                            {ch.muted
-                              ? "Mudo"
-                              : ch.solo
-                              ? "Solo"
-                              : `${Math.round(ch.volume * 100)}%`}
-                          </span>
+                          <div className="flex items-center gap-1.5 text-[11px] font-mono text-muted-foreground">
+                            <select
+                              value={tr.category}
+                              onChange={(e) => {
+                                const nextCat = e.target.value as StemCategory;
+                                setTracks((prev) =>
+                                  prev.map((item) =>
+                                    item.id === tr.id
+                                      ? { ...item, category: nextCat }
+                                      : item
+                                  )
+                                );
+                              }}
+                              aria-label={`Instrumento de ${tr.label}`}
+                              className="bg-transparent text-muted-foreground hover:text-foreground focus:outline-none cursor-pointer truncate"
+                            >
+                              <option value="vocals">{t("studyRoomStemVocals")}</option>
+                              <option value="drums">{t("studyRoomStemDrums")}</option>
+                              <option value="bass">{t("studyRoomStemBass")}</option>
+                              <option value="guitar">{t("studyRoomStemGuitar")}</option>
+                              <option value="keys">{t("studyRoomStemKeys")}</option>
+                              <option value="other">{t("studyRoomStemOther")}</option>
+                            </select>
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums shrink-0">
+                              {tr.muted
+                                ? "Mudo"
+                                : tr.solo
+                                ? "Solo"
+                                : `${Math.round(tr.volume * 100)}%`}
+                            </span>
+                          </div>
                         </div>
                       </div>
 
@@ -1274,18 +1455,18 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
                           <button
                             type="button"
                             onClick={() =>
-                              setChannels((prev) => ({
-                                ...prev,
-                                [stem]: {
-                                  ...prev[stem],
-                                  muted: !prev[stem].muted,
-                                },
-                              }))
+                              setTracks((prev) =>
+                                prev.map((item) =>
+                                  item.id === tr.id
+                                    ? { ...item, muted: !item.muted }
+                                    : item
+                                )
+                              )
                             }
-                            aria-pressed={ch.muted}
-                            title={`Mute ${label}`}
+                            aria-pressed={tr.muted}
+                            title={`Mute ${tr.label}`}
                             className={`size-9 rounded-lg border font-mono text-xs font-bold transition-colors cursor-pointer ${
-                              ch.muted
+                              tr.muted
                                 ? "bg-destructive text-white border-destructive"
                                 : "bg-card text-muted-foreground border-border hover:text-foreground"
                             }`}
@@ -1295,18 +1476,18 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
                           <button
                             type="button"
                             onClick={() =>
-                              setChannels((prev) => ({
-                                ...prev,
-                                [stem]: {
-                                  ...prev[stem],
-                                  solo: !prev[stem].solo,
-                                },
-                              }))
+                              setTracks((prev) =>
+                                prev.map((item) =>
+                                  item.id === tr.id
+                                    ? { ...item, solo: !item.solo }
+                                    : item
+                                )
+                              )
                             }
-                            aria-pressed={ch.solo}
-                            title={`Solo ${label}`}
+                            aria-pressed={tr.solo}
+                            title={`Solo ${tr.label}`}
                             className={`size-9 rounded-lg border font-mono text-xs font-bold transition-colors cursor-pointer ${
-                              ch.solo
+                              tr.solo
                                 ? "bg-primary text-primary-foreground border-primary"
                                 : "bg-card text-muted-foreground border-border hover:text-foreground"
                             }`}
@@ -1320,18 +1501,20 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
                           <button
                             type="button"
                             onClick={() =>
-                              setChannels((prev) => ({
-                                ...prev,
-                                [stem]: {
-                                  ...prev[stem],
-                                  muted: !prev[stem].muted,
-                                },
-                              }))
+                              setTracks((prev) =>
+                                prev.map((item) =>
+                                  item.id === tr.id
+                                    ? { ...item, muted: !item.muted }
+                                    : item
+                                )
+                              )
                             }
-                            aria-label={ch.muted ? "Ativar faixa" : "Silenciar faixa"}
+                            aria-label={
+                              tr.muted ? "Ativar faixa" : "Silenciar faixa"
+                            }
                             className="p-1 text-muted-foreground hover:text-foreground cursor-pointer shrink-0"
                           >
-                            {isSilenced || ch.volume === 0 ? (
+                            {isSilenced || tr.volume === 0 ? (
                               <VolumeX className="size-4 text-destructive" />
                             ) : (
                               <Volume2 className="size-4" />
@@ -1342,19 +1525,22 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
                             min={0}
                             max={1.25}
                             step={0.01}
-                            value={ch.volume}
+                            value={tr.volume}
                             onChange={(e) => {
                               const vol = parseFloat(e.target.value);
-                              setChannels((prev) => ({
-                                ...prev,
-                                [stem]: {
-                                  ...prev[stem],
-                                  volume: vol,
-                                  muted: vol === 0 ? true : false,
-                                },
-                              }));
+                              setTracks((prev) =>
+                                prev.map((item) =>
+                                  item.id === tr.id
+                                    ? {
+                                        ...item,
+                                        volume: vol,
+                                        muted: vol === 0 ? true : false,
+                                      }
+                                    : item
+                                )
+                              );
                             }}
-                            aria-label={`Volume ${label}`}
+                            aria-label={`Volume ${tr.label}`}
                             className="w-full h-2 bg-muted rounded-lg appearance-none cursor-pointer accent-primary"
                           />
                         </div>
@@ -1362,13 +1548,25 @@ export function StudyRoomStudio({ expandTrigger }: StudyRoomStudioProps) {
                         {/* Download WAV */}
                         <button
                           type="button"
-                          onClick={() => handleDownloadStem(stem)}
-                          title={`${t("studyRoomDownloadWav")} (${label})`}
+                          onClick={() => handleDownloadTrack(tr)}
+                          title={`${t("studyRoomDownloadWav")} (${tr.label})`}
                           className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border bg-card text-xs font-semibold text-foreground hover:border-primary/50 hover:text-primary transition-colors cursor-pointer shrink-0 whitespace-nowrap"
                         >
                           <Download className="size-3.5" />
                           <span className="hidden md:inline">WAV</span>
                         </button>
+
+                        {tracks.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveTrack(tr.id)}
+                            title={`Remover ${tr.label}`}
+                            aria-label={`Remover ${tr.label}`}
+                            className="p-2 rounded-lg border border-border bg-card text-muted-foreground hover:text-destructive hover:border-destructive/40 transition-colors cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="size-3.5" />
+                          </button>
+                        )}
                       </div>
                     </div>
                   );

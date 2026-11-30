@@ -214,6 +214,114 @@ export function extractWaveformPeaks(
   return peaks.map((p) => Math.max(0.06, Math.min(1, p / maxPeak)));
 }
 
+export type StemCategory =
+  | "vocals"
+  | "drums"
+  | "bass"
+  | "guitar"
+  | "keys"
+  | "other";
+
+export function identifyStemFromFilename(filename: string): {
+  category: StemCategory;
+  cleanName: string;
+} {
+  const baseName = filename.replace(/\.[^/.]+$/, "");
+  const cleanName = baseName.replace(/[_]+/g, " ").replace(/\s+/g, " ").trim() || filename;
+  const normalized = cleanName
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  const hasKeyword = (keywords: string[]) =>
+    keywords.some((kw) => {
+      const pattern = new RegExp(`(?:^|[^a-z0-9])${kw}(?:$|[^a-z0-9])`, "i");
+      return pattern.test(normalized) || normalized.includes(kw);
+    });
+
+  if (
+    hasKeyword([
+      "vocals",
+      "vocal",
+      "vozes",
+      "voz",
+      "lead",
+      "backing",
+      "bgv",
+      "choir",
+      "coro",
+      "vox",
+      "cantor",
+      "singer",
+    ])
+  ) {
+    return { category: "vocals", cleanName };
+  }
+
+  if (
+    hasKeyword([
+      "drums",
+      "drum",
+      "bateria",
+      "batera",
+      "kick",
+      "bumbo",
+      "snare",
+      "caixa",
+      "hihat",
+      "cymbal",
+      "prato",
+      "percussion",
+      "percussao",
+      "perc",
+      "toms",
+    ])
+  ) {
+    return { category: "drums", cleanName };
+  }
+
+  if (hasKeyword(["contrabaixo", "bass", "baixo", "808", "sub"])) {
+    return { category: "bass", cleanName };
+  }
+
+  if (
+    hasKeyword([
+      "violao",
+      "guitarra",
+      "guitar",
+      "acoustic",
+      "electric",
+      "gtr",
+      "cavaquinho",
+      "ukulele",
+    ])
+  ) {
+    return { category: "guitar", cleanName };
+  }
+
+  if (
+    hasKeyword([
+      "piano",
+      "teclado",
+      "keyboard",
+      "keys",
+      "synth",
+      "pad",
+      "organ",
+      "orgao",
+      "rhodes",
+      "strings",
+      "cordas",
+      "metais",
+      "brass",
+    ])
+  ) {
+    return { category: "keys", cleanName };
+  }
+
+  return { category: "other", cleanName };
+}
+
 export function extractPeaksFromAudioBuffer(
   buffer: AudioBuffer,
   bars = 120
@@ -222,6 +330,26 @@ export function extractPeaksFromAudioBuffer(
   const right =
     buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : left;
   return extractWaveformPeaks(left, right, bars);
+}
+
+export function extractCombinedPeaksFromBuffers(
+  buffers: AudioBuffer[],
+  bars = 120
+): number[] {
+  if (buffers.length === 0) return Array.from({ length: bars }, () => 0.15);
+  if (buffers.length === 1) return extractPeaksFromAudioBuffer(buffers[0]!, bars);
+
+  const perTrack = buffers.map((b) => extractPeaksFromAudioBuffer(b, bars));
+  const combined: number[] = [];
+  for (let i = 0; i < bars; i++) {
+    let maxVal = 0.06;
+    for (let t = 0; t < perTrack.length; t++) {
+      const v = perTrack[t]![i] ?? 0;
+      if (v > maxVal) maxVal = v;
+    }
+    combined.push(maxVal);
+  }
+  return combined;
 }
 
 function trackToAudioBuffer(
