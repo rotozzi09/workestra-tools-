@@ -187,119 +187,414 @@ export function detectPitchYIN(
 }
 
 /**
- * Key estimation engine based on note histogram and diatonic weight analysis
+ * Key estimation engine based on Krumhansl-Schmuckler cognitive key-finding algorithm
  */
 export interface KeyMatchSuggestion {
   keyIndex: number; // 0 to 11 in Circle of Fifths FIELDS
   keyName: string; // e.g. "Sol Maior (G)"
-  relativeName: string; // e.g. "Mi menor (Em)"
+  rootNamePt: string;
+  rootNameEn: string;
+  relativeName: string; // e.g. "Relativo: Mi menor (Em)"
   mode: "major" | "minor";
   score: number; // 0 to 100 percentage match
   matchingNotes: string[];
   totalSungNotes: number;
+  diatonicChordsPt: string[];
+  diatonicChordsEn: string[];
+  scaleDegreeNotes: string[];
 }
 
-// Major scale intervals: [0, 2, 4, 5, 7, 9, 11]
-const MAJOR_SCALE_INTERVALS = [0, 2, 4, 5, 7, 9, 11];
-// Natural minor scale intervals: [0, 2, 3, 5, 7, 8, 10]
-const MINOR_SCALE_INTERVALS = [0, 2, 3, 5, 7, 8, 10];
+export interface MelodyNote {
+  id: string;
+  midiNote: number;
+  pitchClass: number; // 0-11
+  noteNamePt: string;
+  noteNameEn: string;
+  fullNotationPt: string;
+  fullNotationEn: string;
+  frequency: number;
+  durationMs: number;
+  timestamp: number;
+}
 
 // Circle of Fifths tonic pitch classes (0=C, 1=G, 2=D, 3=A, 4=E, 5=B, 6=F#, 7=Db, 8=Ab, 9=Eb, 10=Bb, 11=F)
 const CIRCLE_OF_FIFTHS_PITCHES = [0, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5];
 
-export function estimateTonalitiesFromNotes(
-  noteHistogram: Record<number, number>
-): KeyMatchSuggestion[] {
-  // Count total notes recorded
-  const totalOccurrences = Object.values(noteHistogram).reduce((a, b) => a + b, 0);
-  if (totalOccurrences < 3) {
-    return [];
+// Krumhansl-Kessler cognitive key profiles for Major and Minor
+const KK_MAJOR_PROFILE = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+const KK_MINOR_PROFILE = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+
+const MAJOR_SCALE_INTERVALS = [0, 2, 4, 5, 7, 9, 11];
+const MINOR_SCALE_INTERVALS = [0, 2, 3, 5, 7, 8, 10];
+
+/**
+ * Calculates Pearson correlation coefficient between two 12-element vectors
+ */
+function pearsonCorrelation(x: number[], y: number[]): number {
+  let sumX = 0;
+  let sumY = 0;
+  for (let i = 0; i < 12; i++) {
+    sumX += x[i];
+    sumY += y[i];
   }
+  const meanX = sumX / 12;
+  const meanY = sumY / 12;
+
+  let numerator = 0;
+  let denomX = 0;
+  let denomY = 0;
+
+  for (let i = 0; i < 12; i++) {
+    const diffX = x[i] - meanX;
+    const diffY = y[i] - meanY;
+    numerator += diffX * diffY;
+    denomX += diffX * diffX;
+    denomY += diffY * diffY;
+  }
+
+  const denominator = Math.sqrt(denomX * denomY);
+  if (denominator === 0) return 0;
+  return numerator / denominator;
+}
+
+/**
+ * Builds diatonic triad chord names for a given key
+ */
+function getDiatonicChords(rootPitch: number, mode: "major" | "minor"): { pt: string[]; en: string[] } {
+  if (mode === "major") {
+    // I, ii, iii, IV, V, vi, vii°
+    const intervals = [0, 2, 4, 5, 7, 9, 11];
+    const suffixes = ["", "m", "m", "", "", "m", "°"];
+    const pt = intervals.map((int, i) => `${NOTE_NAMES_PT[(rootPitch + int) % 12]}${suffixes[i]}`);
+    const en = intervals.map((int, i) => `${NOTE_NAMES_EN[(rootPitch + int) % 12]}${suffixes[i] === "°" ? "dim" : suffixes[i]}`);
+    return { pt, en };
+  } else {
+    // i, ii°, III, iv, v, VI, VII
+    const intervals = [0, 2, 3, 5, 7, 8, 10];
+    const suffixes = ["m", "°", "", "m", "m", "", ""];
+    const pt = intervals.map((int, i) => `${NOTE_NAMES_PT[(rootPitch + int) % 12]}${suffixes[i]}`);
+    const en = intervals.map((int, i) => `${NOTE_NAMES_EN[(rootPitch + int) % 12]}${suffixes[i] === "°" ? "dim" : suffixes[i]}`);
+    return { pt, en };
+  }
+}
+
+/**
+ * Estimate musical key using Krumhansl-Schmuckler algorithm on pitch distribution
+ */
+export function estimateTonalitiesFromWeights(
+  pitchWeights: number[],
+  sungNotesList: string[] = []
+): KeyMatchSuggestion[] {
+  const totalWeight = pitchWeights.reduce((a, b) => a + b, 0);
+  if (totalWeight <= 0) return [];
+
+  // Count distinct pitch classes sung with meaningful presence
+  const activePitchClasses = pitchWeights.filter((w) => w > totalWeight * 0.03).length;
+  if (activePitchClasses < 2) return [];
 
   const results: KeyMatchSuggestion[] = [];
 
   for (let circleIdx = 0; circleIdx < 12; circleIdx++) {
     const rootPitch = CIRCLE_OF_FIFTHS_PITCHES[circleIdx];
 
-    // 1. Major Key evaluation
-    const majorScalePitches = new Set(MAJOR_SCALE_INTERVALS.map((int) => (rootPitch + int) % 12));
-    let majorScoreSum = 0;
-    const majorMatchedNotes: string[] = [];
-
-    // 2. Minor Key evaluation
-    const minorScalePitches = new Set(MINOR_SCALE_INTERVALS.map((int) => (rootPitch + int) % 12));
-    let minorScoreSum = 0;
-    const minorMatchedNotes: string[] = [];
-
+    // Build shifted K-K profiles for this root
+    const rotatedMajorProfile: number[] = new Array(12);
+    const rotatedMinorProfile: number[] = new Array(12);
     for (let p = 0; p < 12; p++) {
-      const count = noteHistogram[p] || 0;
-      if (count > 0) {
-        const noteStr = NOTE_NAMES_PT[p];
-        if (majorScalePitches.has(p)) {
-          // Weight tonic, 3rd, 5th higher
-          const isTonic = p === rootPitch;
-          const isFifth = p === (rootPitch + 7) % 12;
-          const isThird = p === (rootPitch + 4) % 12;
-          const weight = isTonic ? 1.5 : isFifth ? 1.3 : isThird ? 1.2 : 1.0;
-          majorScoreSum += count * weight;
-          if (!majorMatchedNotes.includes(noteStr)) majorMatchedNotes.push(noteStr);
-        } else {
-          // Penalty for out-of-scale notes
-          majorScoreSum -= count * 0.8;
-        }
-
-        if (minorScalePitches.has(p)) {
-          const isTonic = p === rootPitch;
-          const isFifth = p === (rootPitch + 7) % 12;
-          const isThird = p === (rootPitch + 3) % 12;
-          const weight = isTonic ? 1.5 : isFifth ? 1.3 : isThird ? 1.2 : 1.0;
-          minorScoreSum += count * weight;
-          if (!minorMatchedNotes.includes(noteStr)) minorMatchedNotes.push(noteStr);
-        } else {
-          minorScoreSum -= count * 0.8;
-        }
-      }
+      const relIdx = (p - rootPitch + 12) % 12;
+      rotatedMajorProfile[p] = KK_MAJOR_PROFILE[relIdx];
+      rotatedMinorProfile[p] = KK_MINOR_PROFILE[relIdx];
     }
 
-    const maxPossibleScore = totalOccurrences * 1.5;
-    const normalizedMajorScore = Math.max(0, Math.min(100, Math.round((majorScoreSum / maxPossibleScore) * 100)));
-    const normalizedMinorScore = Math.max(0, Math.min(100, Math.round((minorScoreSum / maxPossibleScore) * 100)));
+    const corrMajor = pearsonCorrelation(pitchWeights, rotatedMajorProfile);
+    const corrMinor = pearsonCorrelation(pitchWeights, rotatedMinorProfile);
 
     const rootNamePt = NOTE_NAMES_PT[rootPitch];
     const rootNameEn = NOTE_NAMES_EN[rootPitch];
-    const relativeMinorPitch = (rootPitch + 9) % 12;
-    const relMinorNamePt = NOTE_NAMES_PT[relativeMinorPitch];
-    const relMinorNameEn = NOTE_NAMES_EN[relativeMinorPitch];
 
-    if (normalizedMajorScore > 20) {
+    // Major evaluation
+    if (corrMajor > 0.15) {
+      const score = Math.min(99, Math.max(15, Math.round(Math.pow(Math.max(0, corrMajor), 1.15) * 100)));
+      const relMinorPitch = (rootPitch + 9) % 12;
+      const chords = getDiatonicChords(rootPitch, "major");
+      const scaleNotes = MAJOR_SCALE_INTERVALS.map((int) => NOTE_NAMES_PT[(rootPitch + int) % 12]);
+      const matching = sungNotesList.filter((n) => scaleNotes.some((sn) => n.startsWith(sn)));
+
       results.push({
         keyIndex: circleIdx,
         keyName: `${rootNamePt} Maior (${rootNameEn})`,
-        relativeName: `Relativo: ${relMinorNamePt}m (${relMinorNameEn}m)`,
+        rootNamePt,
+        rootNameEn,
+        relativeName: `Relativo: ${NOTE_NAMES_PT[relMinorPitch]}m (${NOTE_NAMES_EN[relMinorPitch]}m)`,
         mode: "major",
-        score: normalizedMajorScore,
-        matchingNotes: majorMatchedNotes,
-        totalSungNotes: totalOccurrences,
+        score,
+        matchingNotes: matching.length > 0 ? matching : scaleNotes.slice(0, 5),
+        totalSungNotes: sungNotesList.length || Math.round(totalWeight),
+        diatonicChordsPt: chords.pt,
+        diatonicChordsEn: chords.en,
+        scaleDegreeNotes: scaleNotes,
       });
     }
 
-    if (normalizedMinorScore > 20) {
-      const relativeMajorPitch = (rootPitch + 3) % 12;
-      const relMajorNamePt = NOTE_NAMES_PT[relativeMajorPitch];
-      const relMajorNameEn = NOTE_NAMES_EN[relativeMajorPitch];
+    // Minor evaluation
+    if (corrMinor > 0.15) {
+      const score = Math.min(99, Math.max(15, Math.round(Math.pow(Math.max(0, corrMinor), 1.15) * 100)));
+      const relMajorPitch = (rootPitch + 3) % 12;
+      const chords = getDiatonicChords(rootPitch, "minor");
+      const scaleNotes = MINOR_SCALE_INTERVALS.map((int) => NOTE_NAMES_PT[(rootPitch + int) % 12]);
+      const matching = sungNotesList.filter((n) => scaleNotes.some((sn) => n.startsWith(sn)));
+
       results.push({
         keyIndex: circleIdx,
         keyName: `${rootNamePt} Menor (${rootNameEn}m)`,
-        relativeName: `Relativo: ${relMajorNamePt} Maior (${relMajorNameEn})`,
+        rootNamePt,
+        rootNameEn,
+        relativeName: `Relativo: ${NOTE_NAMES_PT[relMajorPitch]} Maior (${NOTE_NAMES_EN[relMajorPitch]})`,
         mode: "minor",
-        score: normalizedMinorScore,
-        matchingNotes: minorMatchedNotes,
-        totalSungNotes: totalOccurrences,
+        score,
+        matchingNotes: matching.length > 0 ? matching : scaleNotes.slice(0, 5),
+        totalSungNotes: sungNotesList.length || Math.round(totalWeight),
+        diatonicChordsPt: chords.pt,
+        diatonicChordsEn: chords.en,
+        scaleDegreeNotes: scaleNotes,
       });
     }
   }
 
   return results.sort((a, b) => b.score - a.score).slice(0, 5);
+}
+
+/**
+ * Backward compatibility wrapper for note histogram
+ */
+export function estimateTonalitiesFromNotes(
+  noteHistogram: Record<number, number>
+): KeyMatchSuggestion[] {
+  const weights: number[] = new Array(12).fill(0);
+  const sungNotes: string[] = [];
+
+  for (let p = 0; p < 12; p++) {
+    weights[p] = noteHistogram[p] || 0;
+    if (weights[p] > 0) {
+      sungNotes.push(NOTE_NAMES_PT[p]);
+    }
+  }
+
+  return estimateTonalitiesFromWeights(weights, sungNotes);
+}
+
+/**
+ * PitchSmoother: Eliminates needle flutter, microphone glitch spikes, and flickering note badges.
+ * Uses a rolling median filter on frequency, exponential cents damping with deadband, and note hysteresis.
+ */
+export class PitchSmoother {
+  private freqHistory: number[] = [];
+  private readonly windowSize: number = 5;
+  private smoothedCents: number = 0;
+  private currentMidi: number | null = null;
+  private candidateMidi: number | null = null;
+  private candidateCount: number = 0;
+  private readonly hysteresisThreshold: number = 2; // frames needed to change note display
+  private lastActiveTimestamp: number = 0;
+
+  public process(raw: PitchDetectionResult | null, nowMs: number = performance.now()): PitchDetectionResult | null {
+    if (!raw || raw.clarity < 0.7 || raw.frequency < 50 || raw.frequency > 1500) {
+      // If silent for > 220ms, gently reset the buffer
+      if (this.lastActiveTimestamp > 0 && nowMs - this.lastActiveTimestamp > 220) {
+        this.freqHistory = [];
+        this.currentMidi = null;
+        this.candidateMidi = null;
+        this.candidateCount = 0;
+      }
+      return null;
+    }
+
+    this.lastActiveTimestamp = nowMs;
+
+    // 1. Median frequency filtering to reject octave jumps and consonant bursts
+    this.freqHistory.push(raw.frequency);
+    if (this.freqHistory.length > this.windowSize) {
+      this.freqHistory.shift();
+    }
+    const sorted = [...this.freqHistory].sort((a, b) => a - b);
+    const medianFreq = sorted[Math.floor(sorted.length / 2)];
+
+    // 2. Note identification from median frequency
+    const rawMidi = Math.round(12 * (Math.log(medianFreq / 440) / Math.log(2)) + 69);
+    
+    // Note name hysteresis (prevents jittering between adjacent semitones)
+    if (this.currentMidi === null) {
+      this.currentMidi = rawMidi;
+      this.candidateMidi = null;
+      this.candidateCount = 0;
+    } else if (rawMidi !== this.currentMidi) {
+      if (rawMidi === this.candidateMidi) {
+        this.candidateCount++;
+        if (this.candidateCount >= this.hysteresisThreshold) {
+          this.currentMidi = rawMidi;
+          this.candidateMidi = null;
+          this.candidateCount = 0;
+        }
+      } else {
+        this.candidateMidi = rawMidi;
+        this.candidateCount = 1;
+      }
+    } else {
+      this.candidateCount = 0;
+      this.candidateMidi = null;
+    }
+
+    const effectiveMidi = this.currentMidi;
+    const standardFreq = 440 * Math.pow(2, (effectiveMidi - 69) / 12);
+    const rawCents = Math.round(1200 * (Math.log(medianFreq / standardFreq) / Math.log(2)));
+
+    // 3. Cents exponential smoothing with deadband for analog studio feel
+    const delta = rawCents - this.smoothedCents;
+    if (Math.abs(delta) > 1.2) {
+      // 0.28 smoothing factor offers crisp responsiveness without micro-tremor
+      this.smoothedCents += delta * 0.28;
+    }
+
+    const pitchClass = ((effectiveMidi % 12) + 12) % 12;
+    const octave = Math.floor(effectiveMidi / 12) - 1;
+    const noteName = NOTE_NAMES_EN[pitchClass];
+    const latinName = NOTE_NAMES_PT[pitchClass];
+
+    return {
+      frequency: medianFreq,
+      midi: effectiveMidi + this.smoothedCents / 100,
+      noteMidi: effectiveMidi,
+      noteName,
+      latinName,
+      octave,
+      cents: Math.round(this.smoothedCents),
+      clarity: raw.clarity,
+      volume: raw.volume,
+    };
+  }
+
+  public reset(): void {
+    this.freqHistory = [];
+    this.smoothedCents = 0;
+    this.currentMidi = null;
+    this.candidateMidi = null;
+    this.candidateCount = 0;
+    this.lastActiveTimestamp = 0;
+  }
+}
+
+/**
+ * MelodyCollector: Collects debounced musical note events and duration-weighted pitch profiles.
+ * Eliminates frame-rate bias and generates a clean melody tape.
+ */
+export class MelodyCollector {
+  private activeNoteMidi: number | null = null;
+  private activeNoteStartMs: number = 0;
+  private activeNoteFreqSum: number = 0;
+  private activeNoteFrames: number = 0;
+  private durationWeights: number[] = new Array(12).fill(0);
+  private tape: MelodyNote[] = [];
+  private readonly maxTapeLength: number = 20;
+  private readonly minStableDurationMs: number = 80; // Must sustain 80ms to count as a note
+  private lastSampleTime: number = 0;
+
+  public process(pitch: PitchDetectionResult | null, nowMs: number = performance.now()): MelodyNote | null {
+    let finalizedNote: MelodyNote | null = null;
+
+    if (pitch && pitch.clarity >= 0.72) {
+      const midi = pitch.noteMidi;
+      const dt = this.lastSampleTime > 0 ? Math.min(50, nowMs - this.lastSampleTime) : 16;
+      this.lastSampleTime = nowMs;
+
+      if (this.activeNoteMidi === midi) {
+        // Sustaining current note
+        this.activeNoteFreqSum += pitch.frequency;
+        this.activeNoteFrames++;
+      } else {
+        // New note started - finalize old note if it was sustained long enough
+        if (this.activeNoteMidi !== null) {
+          const duration = nowMs - this.activeNoteStartMs;
+          if (duration >= this.minStableDurationMs) {
+            finalizedNote = this.commitNote(this.activeNoteMidi, duration, this.activeNoteFreqSum / Math.max(1, this.activeNoteFrames), nowMs);
+          }
+        }
+        // Start tracking new note
+        this.activeNoteMidi = midi;
+        this.activeNoteStartMs = nowMs;
+        this.activeNoteFreqSum = pitch.frequency;
+        this.activeNoteFrames = 1;
+      }
+    } else {
+      // Silence / unvoiced sound
+      if (this.activeNoteMidi !== null) {
+        const duration = nowMs - this.activeNoteStartMs;
+        if (duration >= this.minStableDurationMs) {
+          finalizedNote = this.commitNote(this.activeNoteMidi, duration, this.activeNoteFreqSum / Math.max(1, this.activeNoteFrames), nowMs);
+        }
+        this.activeNoteMidi = null;
+        this.activeNoteStartMs = 0;
+        this.activeNoteFreqSum = 0;
+        this.activeNoteFrames = 0;
+      }
+      this.lastSampleTime = nowMs;
+    }
+
+    return finalizedNote;
+  }
+
+  private commitNote(midi: number, durationMs: number, avgFreq: number, timestamp: number): MelodyNote {
+    const pitchClass = ((midi % 12) + 12) % 12;
+    const octave = Math.floor(midi / 12) - 1;
+    const noteNamePt = NOTE_NAMES_PT[pitchClass];
+    const noteNameEn = NOTE_NAMES_EN[pitchClass];
+
+    // Duration-weighted addition (capped at 4s per note to avoid disproportionate bias)
+    const effectiveWeight = Math.min(4000, durationMs);
+    this.durationWeights[pitchClass] += effectiveWeight;
+
+    const melodyNote: MelodyNote = {
+      id: `${midi}-${timestamp}-${Math.random().toString(36).slice(2, 6)}`,
+      midiNote: midi,
+      pitchClass,
+      noteNamePt,
+      noteNameEn,
+      fullNotationPt: `${noteNamePt}${octave}`,
+      fullNotationEn: `${noteNameEn}${octave}`,
+      frequency: Math.round(avgFreq),
+      durationMs: Math.round(durationMs),
+      timestamp,
+    };
+
+    this.tape.push(melodyNote);
+    if (this.tape.length > this.maxTapeLength) {
+      this.tape.shift();
+    }
+
+    return melodyNote;
+  }
+
+  public getTape(): MelodyNote[] {
+    return [...this.tape];
+  }
+
+  public getWeights(): number[] {
+    return [...this.durationWeights];
+  }
+
+  public getEstimatedKeys(): KeyMatchSuggestion[] {
+    const sungNotesList = this.tape.map((n) => n.fullNotationPt);
+    return estimateTonalitiesFromWeights(this.durationWeights, sungNotesList);
+  }
+
+  public clear(): void {
+    this.activeNoteMidi = null;
+    this.activeNoteStartMs = 0;
+    this.activeNoteFreqSum = 0;
+    this.activeNoteFrames = 0;
+    this.durationWeights.fill(0);
+    this.tape = [];
+    this.lastSampleTime = 0;
+  }
 }
 
 /**
