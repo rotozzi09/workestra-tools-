@@ -136,11 +136,12 @@ export function VocalPitchDetector({
     };
   }, []);
 
-  const startListening = async () => {
+  const startListening = async (): Promise<boolean> => {
     setMicPermissionError(null);
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error("Seu navegador não suporta captura de microfone via Web Audio.");
+        setMicPermissionError("Seu navegador não suporta captura de microfone via Web Audio.");
+        return false;
       }
 
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -170,14 +171,22 @@ export function VocalPitchDetector({
       pitchSmootherRef.current.reset();
       setIsListening(true);
       startPitchLoop();
+      return true;
     } catch (err: unknown) {
-      console.error("Erro ao acessar microfone:", err);
-      const message =
-        err instanceof Error
-          ? err.message
-          : "Permissão de microfone negada. Por favor, libere o microfone no navegador.";
+      const isPermissionDenied =
+        (err instanceof DOMException && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError")) ||
+        (err instanceof Error && /permission|denied|allowed/i.test(err.message));
+
+      const message = isPermissionDenied
+        ? "Permissão de microfone negada. Clique no ícone de cadeado/ajustes ao lado do link do site para autorizar o microfone."
+        : err instanceof Error
+        ? err.message
+        : "Permissão de microfone negada. Por favor, libere o microfone no navegador.";
+
+      console.warn("Aviso de microfone:", message);
       setMicPermissionError(message);
       setIsListening(false);
+      return false;
     }
   };
 
@@ -204,18 +213,19 @@ export function VocalPitchDetector({
     pitchSmootherRef.current.reset();
   }, []);
 
-  const handleToggleListening = () => {
+  const handleToggleListening = async () => {
     if (isListening) {
       stopListening();
     } else {
-      startListening();
+      await startListening();
     }
   };
 
   // Start 5-second Phrase Capture ("Cantar Trecho")
   const startPhraseCapture = async () => {
     if (!isListening) {
-      await startListening();
+      const started = await startListening();
+      if (!started) return;
     }
 
     melodyCollectorRef.current.clear();
